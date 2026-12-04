@@ -3,36 +3,37 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct BundleReportView: View {
-    @EnvironmentObject private var catalog: AppCatalog
+    @Environment(AppCatalog.self) private var catalog
     @AppStorage("showUtilityApps") private var showUtilityApps = false
     @AppStorage("showAppleDefaultApps") private var showAppleDefaultApps = true
     @AppStorage("showPersonalApps") private var showPersonalApps = true
     @State private var searchText = ""
-    @State private var selection: InstalledApp?
+    // Selected by URL, which stays the same across refreshes even when the
+    // app's version or size changes.
+    @State private var selection: InstalledApp.ID?
+    @State private var appsByURL: [URL: InstalledApp] = [:]
+    // Recomputed only when the apps, toggles or search change, not on every
+    // body evaluation (such as a selection click).
+    @State private var visibleApps: [InstalledApp] = []
 
-    private var filteredApps: [InstalledApp] {
-        let userFacingApps = catalog.apps.filter { app in
-            (showUtilityApps || !isUtilityApp(app)) &&
-            (showAppleDefaultApps || !isAppleDefaultApp(app)) &&
-            (showPersonalApps || !isPersonalApp(app))
-        }
-
-        guard !searchText.isEmpty else { return userFacingApps }
-        return userFacingApps.filter {
-            $0.name.localizedCaseInsensitiveContains(searchText) ||
-            ($0.bundleIdentifier?.localizedCaseInsensitiveContains(searchText) ?? false)
-        }
+    private var filter: AppListFilter {
+        AppListFilter(
+            showUtilityApps: showUtilityApps,
+            showAppleDefaultApps: showAppleDefaultApps,
+            showPersonalApps: showPersonalApps,
+            searchText: searchText
+        )
     }
 
     var body: some View {
         NavigationSplitView {
-            List(filteredApps, selection: $selection) { app in
-                AppRow(app: app).tag(app)
+            List(visibleApps, selection: $selection) { app in
+                AppRow(app: app)
             }
             .overlay {
                 if catalog.isScanning && catalog.apps.isEmpty {
                     ProgressView("Finding applications…")
-                } else if filteredApps.isEmpty {
+                } else if visibleApps.isEmpty {
                     ContentUnavailableView.search(text: searchText)
                 }
             }
@@ -43,8 +44,8 @@ struct BundleReportView: View {
             )
             .navigationSplitViewColumnWidth(min: 280, ideal: 340)
         } detail: {
-            if let selection {
-                DetailView(app: selection)
+            if let selectedApp {
+                DetailView(app: selectedApp)
             } else {
                 ContentUnavailableView(
                     "Choose an Application",
@@ -67,7 +68,7 @@ struct BundleReportView: View {
             ToolbarItem(placement: .automatic) {
                 ControlGroup {
                     Button {
-                        guard let app = selection else { return }
+                        guard let app = selectedApp else { return }
                         exportIcon(for: app)
                     } label: {
                         Label("Export Icon…", systemImage: "square.and.arrow.down")
@@ -76,7 +77,7 @@ struct BundleReportView: View {
                     .disabled(selection == nil)
 
                     Button {
-                        guard let app = selection else { return }
+                        guard let app = selectedApp else { return }
                         NSWorkspace.shared.activateFileViewerSelecting([app.url])
                     } label: {
                         Label("Reveal in Finder", systemImage: "folder")
@@ -85,7 +86,7 @@ struct BundleReportView: View {
                     .disabled(selection == nil)
 
                     Button {
-                        guard let app = selection else { return }
+                        guard let app = selectedApp else { return }
                         NSWorkspace.shared.openApplication(at: app.url, configuration: .init())
                     } label: {
                         Label("Open", systemImage: "arrow.up.forward.app")
@@ -121,27 +122,19 @@ struct BundleReportView: View {
                 }
             }
         }
-        .onChange(of: catalog.apps) { _, apps in
-            if let selectedURL = selection?.url {
-                selection = apps.first { $0.url == selectedURL }
-            } else if let first = filteredApps.first {
-                selection = first
-            }
+        .onChange(of: filter, initial: true) { _, filter in
+            visibleApps = filter.apply(to: catalog.apps)
+        }
+        // Runs on appear and once per completed scan.
+        .onChange(of: catalog.apps, initial: true) { _, apps in
+            appsByURL = Dictionary(apps.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+            visibleApps = filter.apply(to: apps)
+            selection = AppSelection.resolve(current: selection, in: apps, visible: visibleApps)
         }
     }
 
-    private func isUtilityApp(_ app: InstalledApp) -> Bool {
-        let path = app.url.standardized.path
-        return path.contains("/Applications/Utilities/") ||
-            path.contains("/System/Applications/Utilities/")
-    }
-
-    private func isAppleDefaultApp(_ app: InstalledApp) -> Bool {
-        app.url.standardized.path.hasPrefix("/System/Applications/")
-    }
-
-    private func isPersonalApp(_ app: InstalledApp) -> Bool {
-        app.url.standardized.path.hasPrefix("\(NSHomeDirectory())/Applications/")
+    private var selectedApp: InstalledApp? {
+        selection.flatMap { appsByURL[$0] }
     }
 
     private func exportIcon(for app: InstalledApp) {
@@ -178,7 +171,7 @@ private struct AppRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
+            Image(nsImage: AppIconCache.shared.icon(for: app.url))
                 .resizable()
                 .frame(width: 28, height: 28)
             VStack(alignment: .leading, spacing: 2) {
@@ -200,7 +193,9 @@ private struct DetailView: View {
     @State private var appSizeOnDisk: Int64?
     @State private var iconFileSizeOnDisk: Int64?
     @State private var isCalculatingSizes = false
-    @State private var copiedField: String?
+    // A shared object rather than a String binding: only the fields that read
+    // it redraw when Copy is clicked, not the whole detail pane.
+    @State private var copyFeedback = CopyFeedback()
     @AppStorage(DetailFieldPreference.version) private var showVersion = true
     @AppStorage(DetailFieldPreference.build) private var showBuild = true
     @AppStorage(DetailFieldPreference.bundleIdentifier) private var showBundleIdentifier = true
@@ -227,7 +222,7 @@ private struct DetailView: View {
                             value: app.shortVersion,
                             unavailableMessage: "This application does not declare a version.",
                             fieldID: "version",
-                            copiedField: $copiedField
+                            copyFeedback: copyFeedback
                         )
                     }
 
@@ -237,7 +232,7 @@ private struct DetailView: View {
                             value: app.buildVersion,
                             unavailableMessage: "This application does not declare a build number.",
                             fieldID: "build",
-                            copiedField: $copiedField
+                            copyFeedback: copyFeedback
                         )
                     }
 
@@ -247,7 +242,7 @@ private struct DetailView: View {
                             value: app.bundleIdentifier,
                             unavailableMessage: "This application does not declare a bundle identifier.",
                             fieldID: "bundleIdentifier",
-                            copiedField: $copiedField
+                            copyFeedback: copyFeedback
                         )
                     }
 
@@ -260,7 +255,7 @@ private struct DetailView: View {
                             sizeOnDisk: appSizeOnDisk,
                             isCalculatingSize: isCalculatingSizes,
                             revealURL: app.url,
-                            copiedField: $copiedField
+                            copyFeedback: copyFeedback
                         )
                     }
 
@@ -272,7 +267,7 @@ private struct DetailView: View {
                             fieldID: "appIconPath",
                             sizeOnDisk: iconFileSizeOnDisk,
                             isCalculatingSize: isCalculatingSizes && app.iconFileURL != nil,
-                            copiedField: $copiedField
+                            copyFeedback: copyFeedback
                         )
                     }
 
@@ -290,7 +285,7 @@ private struct DetailView: View {
                                 value: signingInfo?.requirement,
                                 unavailableMessage: "No designated code requirement is available.",
                                 fieldID: "codeRequirement",
-                                copiedField: $copiedField
+                                copyFeedback: copyFeedback
                             )
                         }
 
@@ -300,7 +295,7 @@ private struct DetailView: View {
                                 value: signingInfo?.signingIdentity,
                                 unavailableMessage: "No signing identity is available.",
                                 fieldID: "signingIdentity",
-                                copiedField: $copiedField
+                                copyFeedback: copyFeedback
                             )
                         }
 
@@ -310,7 +305,7 @@ private struct DetailView: View {
                                 value: signingInfo?.teamIdentifier,
                                 unavailableMessage: "No Team ID is available.",
                                 fieldID: "teamIdentifier",
-                                copiedField: $copiedField
+                                copyFeedback: copyFeedback
                             )
                         }
                     }
@@ -325,7 +320,7 @@ private struct DetailView: View {
             .padding(28)
         }
         .task(id: app) {
-            copiedField = nil
+            copyFeedback.copiedField = nil
             isLoadingSigningInfo = true
             signingInfo = nil
             let result = await Task.detached(priority: .userInitiated) {
@@ -489,7 +484,7 @@ private struct AppIdentityCard: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 18) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
+            Image(nsImage: AppIconCache.shared.icon(for: app.url))
                 .resizable()
                 .frame(width: 80, height: 80)
                 .shadow(radius: 4, y: 2)
@@ -551,6 +546,13 @@ private struct MetadataItem: View {
     }
 }
 
+/// Which detail field was copied last, so its Copy button can show "Copied".
+@MainActor
+@Observable
+private final class CopyFeedback {
+    var copiedField: String?
+}
+
 private struct DetailField: View {
     let title: String
     let value: String?
@@ -559,7 +561,7 @@ private struct DetailField: View {
     let sizeOnDisk: Int64?
     let isCalculatingSize: Bool
     let revealURL: URL?
-    @Binding var copiedField: String?
+    let copyFeedback: CopyFeedback
 
     init(
         title: String,
@@ -569,7 +571,7 @@ private struct DetailField: View {
         sizeOnDisk: Int64? = nil,
         isCalculatingSize: Bool = false,
         revealURL: URL? = nil,
-        copiedField: Binding<String?>
+        copyFeedback: CopyFeedback
     ) {
         self.title = title
         self.value = value
@@ -578,7 +580,7 @@ private struct DetailField: View {
         self.sizeOnDisk = sizeOnDisk
         self.isCalculatingSize = isCalculatingSize
         self.revealURL = revealURL
-        _copiedField = copiedField
+        self.copyFeedback = copyFeedback
     }
 
     var body: some View {
@@ -621,18 +623,22 @@ private struct DetailField: View {
         guard let value else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
-        copiedField = fieldID
+        copyFeedback.copiedField = fieldID
     }
 
     private func formattedSize(_ size: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 
+    private var isCopied: Bool {
+        copyFeedback.copiedField == fieldID
+    }
+
     private var copyButton: some View {
         Button { copyValue() } label: {
             Label(
-                copiedField == fieldID ? "Copied" : "Copy",
-                systemImage: copiedField == fieldID ? "checkmark" : "doc.on.doc"
+                isCopied ? "Copied" : "Copy",
+                systemImage: isCopied ? "checkmark" : "doc.on.doc"
             )
         }
         .controlSize(.small)

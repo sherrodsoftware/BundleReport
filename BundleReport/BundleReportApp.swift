@@ -4,7 +4,7 @@ import SwiftUI
 @main
 struct BundleReportApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
-    @StateObject private var catalog = AppCatalog()
+    @State private var catalog = AppCatalog()
     @AppStorage("showUtilityApps") private var showUtilityApps = false
     @AppStorage("showAppleDefaultApps") private var showAppleDefaultApps = true
     @AppStorage("showPersonalApps") private var showPersonalApps = true
@@ -21,7 +21,7 @@ struct BundleReportApp: App {
     var body: some Scene {
         WindowGroup {
             BundleReportView()
-                .environmentObject(catalog)
+                .environment(catalog)
                 .frame(minWidth: 940, minHeight: 620)
         }
         .defaultSize(width: 1_060, height: 720)
@@ -75,11 +75,7 @@ struct BundleReportApp: App {
             CommandGroup(after: .sidebar) {
                 Divider()
 
-                Button("Refresh Applications") {
-                    catalog.refresh()
-                }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(catalog.isScanning)
+                RefreshApplicationsButton(catalog: catalog)
 
                 Button(showUtilityApps ? "Hide Utilities Apps" : "Show Utilities Apps") {
                     showUtilityApps.toggle()
@@ -143,5 +139,19 @@ private struct BundleReportSettingsView: View {
         .toggleStyle(.checkbox)
         .padding(24)
         .frame(minWidth: 300)
+    }
+}
+
+// A small View so the menu item observes isScanning itself and its
+// enabled state updates while a scan runs.
+private struct RefreshApplicationsButton: View {
+    let catalog: AppCatalog
+
+    var body: some View {
+        Button("Refresh Applications") {
+            catalog.refresh()
+        }
+        .keyboardShortcut("r", modifiers: .command)
+        .disabled(catalog.isScanning)
     }
 }

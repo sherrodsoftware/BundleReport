@@ -1,5 +1,12 @@
 # Changelog
 
+## Bundle Report 2026.12.04
+
+- The About panel now shows © Sherrod Software and a link to www.sherrodsoftware.com, matching other Sherrod Software apps.
+- Help → Bundle Report Help (⌘?) opens the Bundle Report GitHub repository.
+- The app list does less work when you click, search, filter, scroll, copy or refresh, and app icons are looked up once instead of on every redraw.
+- Bundle Report now runs with Enhanced Security: a hardened memory allocator, read-only loader state and stricter runtime restrictions, plus hardware memory tagging in soft mode on M5 and later Macs.
+
 ## Bundle Report 2026.11.08
 
 - Bundle Report now updates itself. It checks for new versions automatically, and you can check anytime with Bundle Report → Check for Updates….

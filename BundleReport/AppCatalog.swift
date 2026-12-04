@@ -16,6 +16,39 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
     let iconFileURL: URL?
     let isQuarantined: Bool
     let copyright: String?
+    let location: AppLocation
+
+    init(
+        url: URL,
+        name: String,
+        bundleIdentifier: String?,
+        shortVersion: String?,
+        buildVersion: String?,
+        architectures: String?,
+        installationDate: Date?,
+        modificationDate: Date?,
+        minimumOSVersion: String?,
+        isAppStoreApp: Bool,
+        iconFileURL: URL?,
+        isQuarantined: Bool,
+        copyright: String?,
+        location: AppLocation? = nil
+    ) {
+        self.url = url
+        self.name = name
+        self.bundleIdentifier = bundleIdentifier
+        self.shortVersion = shortVersion
+        self.buildVersion = buildVersion
+        self.architectures = architectures
+        self.installationDate = installationDate
+        self.modificationDate = modificationDate
+        self.minimumOSVersion = minimumOSVersion
+        self.isAppStoreApp = isAppStoreApp
+        self.iconFileURL = iconFileURL
+        self.isQuarantined = isQuarantined
+        self.copyright = copyright
+        self.location = location ?? AppLocation(url: url)
+    }
 
     var id: URL { url }
 
@@ -34,6 +67,46 @@ struct InstalledApp: Identifiable, Hashable, Sendable {
 
     var sourceDescription: String {
         isAppStoreApp ? "Mac App Store" : "Outside App Store"
+    }
+}
+
+/// Where an app is installed, worked out once when the app is scanned so
+/// the sidebar filters don't re-derive it from the path on every update.
+/// The flags overlap: apps in /System/Applications/Utilities are both
+/// utilities and default Apple apps.
+struct AppLocation: Hashable, Sendable {
+    let isUtility: Bool
+    let isAppleDefault: Bool
+    let isPersonal: Bool
+
+    init(url: URL, homeDirectory: String = NSHomeDirectory()) {
+        let path = url.standardized.path
+        isUtility = path.contains("/Applications/Utilities/")
+        isAppleDefault = path.hasPrefix("/System/Applications/")
+        isPersonal = path.hasPrefix("\(homeDirectory)/Applications/")
+    }
+}
+
+/// The sidebar's visibility toggles and search text, applied to the scanned apps.
+struct AppListFilter: Equatable, Sendable {
+    var showUtilityApps: Bool
+    var showAppleDefaultApps: Bool
+    var showPersonalApps: Bool
+    var searchText: String
+
+    func apply(to apps: [InstalledApp]) -> [InstalledApp] {
+        apps.filter { app in
+            (showUtilityApps || !app.location.isUtility) &&
+            (showAppleDefaultApps || !app.location.isAppleDefault) &&
+            (showPersonalApps || !app.location.isPersonal) &&
+            matchesSearch(app)
+        }
+    }
+
+    private func matchesSearch(_ app: InstalledApp) -> Bool {
+        guard !searchText.isEmpty else { return true }
+        return app.name.localizedCaseInsensitiveContains(searchText) ||
+            (app.bundleIdentifier?.localizedCaseInsensitiveContains(searchText) ?? false)
     }
 }
 
@@ -116,10 +189,47 @@ enum RelatedFileFinder {
     }
 }
 
+/// Keeps each app's Finder icon so list rows and the detail card don't ask
+/// NSWorkspace for it on every redraw. Cleared on refresh so updated icons show.
 @MainActor
-final class AppCatalog: ObservableObject {
-    @Published private(set) var apps: [InstalledApp] = []
-    @Published private(set) var isScanning = false
+final class AppIconCache {
+    static let shared = AppIconCache()
+
+    private let cache = NSCache<NSURL, NSImage>()
+    private let loadIcon: (URL) -> NSImage
+
+    init(loadIcon: @escaping (URL) -> NSImage = { NSWorkspace.shared.icon(forFile: $0.path) }) {
+        self.loadIcon = loadIcon
+    }
+
+    func icon(for url: URL) -> NSImage {
+        if let icon = cache.object(forKey: url as NSURL) { return icon }
+        let icon = loadIcon(url)
+        cache.setObject(icon, forKey: url as NSURL)
+        return icon
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+    }
+}
+
+enum AppSelection {
+    /// Keeps the selected app if it's still installed, clears it if it was
+    /// removed, and selects the first visible app when nothing was selected.
+    static func resolve(current: URL?, in apps: [InstalledApp], visible: [InstalledApp]) -> URL? {
+        if let current {
+            return apps.contains { $0.url == current } ? current : nil
+        }
+        return visible.first?.url
+    }
+}
+
+@MainActor
+@Observable
+final class AppCatalog {
+    private(set) var apps: [InstalledApp] = []
+    private(set) var isScanning = false
 
     init() {
         refresh()
@@ -128,6 +238,7 @@ final class AppCatalog: ObservableObject {
     func refresh() {
         guard !isScanning else { return }
         isScanning = true
+        AppIconCache.shared.removeAll()
 
         Task {
             let apps = await Task.detached(priority: .userInitiated) {
